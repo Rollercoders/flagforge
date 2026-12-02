@@ -74,7 +74,8 @@ export async function startServer(config: ServerConfig): Promise<StartResult> {
     adminPassword = `ff_admin_${nanoid(32)}`;
     generatedPassword = true;
     console.log('\n========================================');
-    console.log('  ADMIN PASSWORD GENERATED (first boot)');
+    console.log('  ADMIN PASSWORD GENERATED (ADMIN_PASSWORD not set)');
+    console.log('  A new one is generated at every start.');
     console.log(`  ${adminPassword}`);
     console.log('  Set ADMIN_PASSWORD in your .env to keep it stable.');
     console.log('========================================\n');

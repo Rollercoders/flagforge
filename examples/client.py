@@ -1,12 +1,18 @@
 """
-Example RollerFlags client implementation in Python
+Example FlagForge client implementation in Python
+
+Each environment has two API keys:
+- client key (ff_...): read and evaluate flags
+- secret key (ffs_...): everything the client key can do, plus create/update/delete flags
 """
 
 import requests
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Union
+
+FlagValue = Union[bool, int, float, str]
 
 
-class RollerFlagsClient:
+class FlagForgeClient:
     def __init__(self, api_url: str, api_key: str):
         self.api_url = api_url.rstrip('/')
         self.api_key = api_key
@@ -15,9 +21,10 @@ class RollerFlagsClient:
             'Content-Type': 'application/json'
         }
 
-    def is_enabled(self, flag_key: str, context: Optional[Dict[str, Any]] = None) -> bool:
+    def evaluate(self, flag_key: str, context: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
-        Check if a feature flag is enabled for the given context
+        Evaluate a flag for the given context.
+        Returns the full response ({key, value, enabled, metadata}) or None on error.
         """
         try:
             response = requests.post(
@@ -28,17 +35,33 @@ class RollerFlagsClient:
 
             if not response.ok:
                 print(f'Failed to evaluate flag {flag_key}: {response.text}')
-                return False
+                return None
 
-            data = response.json()
-            return data['enabled']
+            return response.json()
         except Exception as e:
             print(f'Error evaluating flag {flag_key}: {e}')
-            return False
+            return None
 
-    def evaluate_many(self, flag_keys: List[str], context: Optional[Dict[str, Any]] = None) -> Dict[str, bool]:
+    def is_enabled(self, flag_key: str, context: Optional[Dict[str, Any]] = None) -> bool:
         """
-        Evaluate multiple flags at once
+        Check if a feature flag is on for the given context (works for every flag type)
+        """
+        result = self.evaluate(flag_key, context)
+        return result['enabled'] if result else False
+
+    def get_value(self, flag_key: str, context: Optional[Dict[str, Any]] = None,
+                  fallback: Optional[FlagValue] = None) -> Optional[FlagValue]:
+        """
+        Get the resolved, typed value of a flag (bool, number or str).
+        Returns `fallback` if the flag can't be evaluated.
+        """
+        result = self.evaluate(flag_key, context)
+        return result['value'] if result else fallback
+
+    def evaluate_many(self, flag_keys: List[str], context: Optional[Dict[str, Any]] = None) -> Dict[str, FlagValue]:
+        """
+        Evaluate multiple flags at once.
+        Returns a dict mapping each key to its typed value (missing flags -> False).
         """
         try:
             response = requests.post(
@@ -61,7 +84,8 @@ class RollerFlagsClient:
 
     def create_flag(self, flag_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
-        Create a new feature flag
+        Create a new feature flag (requires the secret key).
+        New flags always start disabled: enable them with update_flag.
         """
         try:
             response = requests.post(
@@ -77,7 +101,7 @@ class RollerFlagsClient:
 
     def update_flag(self, flag_key: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
-        Update an existing flag
+        Update an existing flag (requires the secret key)
         """
         try:
             response = requests.patch(
@@ -127,19 +151,22 @@ class RollerFlagsClient:
 
 # Usage example
 def main():
-    client = RollerFlagsClient(
-        'http://localhost:3000',
-        'rf_xxxxxxxxxxxxxxxxxx'  # Replace with your API key
-    )
+    api_url = 'http://localhost:3000'
+    # Client key (read/evaluate) — safe to distribute to apps/services
+    client = FlagForgeClient(api_url, 'ff_xxxxxxxxxxxxxxxxxx')
+    # Secret key (writes) — keep it in trusted backends only
+    admin = FlagForgeClient(api_url, 'ffs_xxxxxxxxxxxxxxxxxx')
 
-    # Create a new flag
-    flag = client.create_flag({
+    # Create a new flag (starts disabled)
+    flag = admin.create_flag({
         'key': 'new-feature',
         'name': 'New Feature',
-        'description': 'Our awesome new feature',
-        'enabled': True
+        'description': 'Our awesome new feature'
     })
     print('Created flag:', flag)
+
+    # Enable it
+    admin.update_flag('new-feature', {'enabled': True})
 
     # Check if feature is enabled for a user
     enabled = client.is_enabled('new-feature', {
@@ -150,6 +177,10 @@ def main():
         }
     })
     print('Is enabled:', enabled)
+
+    # number/string flags: read the typed value (created with its type in the web UI)
+    max_items = client.get_value('cart-max-items', {'userId': 'user-123'}, fallback=10)
+    print('Cart max items:', max_items)
 
     # Evaluate multiple flags at once
     results = client.evaluate_many(
@@ -162,7 +193,7 @@ def main():
     print('Batch results:', results)
 
     # Update a flag (enable percentage rollout)
-    client.update_flag('new-feature', {
+    admin.update_flag('new-feature', {
         'rollout': {'percentage': 50}
     })
     print('Updated flag with 50% rollout')
