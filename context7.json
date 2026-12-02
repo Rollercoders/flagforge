@@ -1,0 +1,7 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "FlagForge",
+  "description": "Open-source, on-premise feature flagging platform built for speed and simplicity",
+  "excludeFolders": ["docs/superpowers"],
+  "excludeFiles": ["CHANGELOG.md"]
+}

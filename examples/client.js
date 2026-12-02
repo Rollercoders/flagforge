@@ -1,4 +1,8 @@
-// Example RollerFlags client implementation (functional style)
+// Example FlagForge client implementation (functional style)
+//
+// Each environment has two API keys:
+// - client key (ff_…): read and evaluate flags
+// - secret key (ffs_…): everything the client key can do, plus create/update/delete flags
 
 /**
  * Create request headers for API calls
@@ -11,9 +15,10 @@ function createHeaders(apiKey) {
 }
 
 /**
- * Check if a feature flag is enabled for a given context
+ * Evaluate a flag for a given context.
+ * Returns the full response ({ key, value, enabled, metadata }) or null on error.
  */
-async function isEnabled(apiUrl, apiKey, flagKey, context = {}) {
+async function evaluate(apiUrl, apiKey, flagKey, context = {}) {
   try {
     const response = await fetch(`${apiUrl}/api/evaluate/${flagKey}`, {
       method: 'POST',
@@ -23,19 +28,36 @@ async function isEnabled(apiUrl, apiKey, flagKey, context = {}) {
 
     if (!response.ok) {
       console.error(`Failed to evaluate flag ${flagKey}:`, response.statusText);
-      return false;
+      return null;
     }
 
-    const data = await response.json();
-    return data.enabled;
+    return await response.json();
   } catch (error) {
     console.error(`Error evaluating flag ${flagKey}:`, error);
-    return false;
+    return null;
   }
 }
 
 /**
- * Evaluate multiple flags at once
+ * Check if a feature flag is on for a given context (works for every flag type)
+ */
+async function isEnabled(apiUrl, apiKey, flagKey, context = {}) {
+  const result = await evaluate(apiUrl, apiKey, flagKey, context);
+  return result ? result.enabled : false;
+}
+
+/**
+ * Get the resolved, typed value of a flag (boolean, number or string).
+ * Returns `fallback` if the flag can't be evaluated.
+ */
+async function getValue(apiUrl, apiKey, flagKey, context = {}, fallback = null) {
+  const result = await evaluate(apiUrl, apiKey, flagKey, context);
+  return result ? result.value : fallback;
+}
+
+/**
+ * Evaluate multiple flags at once.
+ * Returns an object mapping each key to its typed value (missing flags → false).
  */
 async function evaluateMany(apiUrl, apiKey, flagKeys, context = {}) {
   try {
@@ -58,7 +80,8 @@ async function evaluateMany(apiUrl, apiKey, flagKeys, context = {}) {
 }
 
 /**
- * Create a new feature flag
+ * Create a new feature flag (requires the secret key).
+ * New flags always start disabled: enable them with updateFlag.
  */
 async function createFlag(apiUrl, apiKey, flagData) {
   try {
@@ -80,7 +103,7 @@ async function createFlag(apiUrl, apiKey, flagData) {
 }
 
 /**
- * Update an existing flag
+ * Update an existing flag (requires the secret key)
  */
 async function updateFlag(apiUrl, apiKey, flagKey, updates) {
   try {
@@ -144,19 +167,22 @@ async function getAllFlags(apiUrl, apiKey) {
 // Usage example
 async function main() {
   const apiUrl = 'http://localhost:3000';
-  const apiKey = 'rf_xxxxxxxxxxxxxxxxxx'; // Replace with your API key
+  const clientKey = 'ff_xxxxxxxxxxxxxxxxxx';  // Replace with your client key (read/evaluate)
+  const secretKey = 'ffs_xxxxxxxxxxxxxxxxxx'; // Replace with your secret key (writes) — backend only
 
-  // Create a new flag
-  const flag = await createFlag(apiUrl, apiKey, {
+  // Create a new flag (starts disabled)
+  const flag = await createFlag(apiUrl, secretKey, {
     key: 'new-feature',
     name: 'New Feature',
-    description: 'Our awesome new feature',
-    enabled: true
+    description: 'Our awesome new feature'
   });
   console.log('Created flag:', flag);
 
+  // Enable it
+  await updateFlag(apiUrl, secretKey, 'new-feature', { enabled: true });
+
   // Check if feature is enabled for a user
-  const enabled = await isEnabled(apiUrl, apiKey, 'new-feature', {
+  const enabled = await isEnabled(apiUrl, clientKey, 'new-feature', {
     userId: 'user-123',
     attributes: {
       plan: 'premium',
@@ -165,10 +191,14 @@ async function main() {
   });
   console.log('Is enabled:', enabled);
 
+  // number/string flags: read the typed value (created with its type in the web UI)
+  const maxItems = await getValue(apiUrl, clientKey, 'cart-max-items', { userId: 'user-123' }, 10);
+  console.log('Cart max items:', maxItems);
+
   // Evaluate multiple flags at once
   const results = await evaluateMany(
     apiUrl,
-    apiKey,
+    clientKey,
     ['new-feature', 'beta-feature', 'experimental'],
     {
       userId: 'user-123',
@@ -178,13 +208,13 @@ async function main() {
   console.log('Batch results:', results);
 
   // Update a flag (enable percentage rollout)
-  await updateFlag(apiUrl, apiKey, 'new-feature', {
+  await updateFlag(apiUrl, secretKey, 'new-feature', {
     rollout: { percentage: 50 }
   });
   console.log('Updated flag with 50% rollout');
 
   // Get all flags
-  const allFlags = await getAllFlags(apiUrl, apiKey);
+  const allFlags = await getAllFlags(apiUrl, clientKey);
   console.log('All flags:', allFlags);
 }
 
@@ -194,7 +224,9 @@ async function main() {
 // Export functions
 export {
   createHeaders,
+  evaluate,
   isEnabled,
+  getValue,
   evaluateMany,
   createFlag,
   updateFlag,

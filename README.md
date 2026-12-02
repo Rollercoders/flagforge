@@ -114,6 +114,8 @@ FlagForge includes a built-in web interface available at `http://localhost:3000`
 
 The web app is protected by a password set via the `ADMIN_PASSWORD` environment variable. On first access you'll be prompted to sign in.
 
+If `ADMIN_PASSWORD` is not set, FlagForge generates a random password at startup and prints it to the console. It changes on every restart, so set `ADMIN_PASSWORD` in `.env` to keep it stable (`flagforge init` does this for you).
+
 ### Projects
 
 After login, the **Projects** page is your home screen. A project groups feature flags by application (e.g. `mobile-app`, `backend`, `website`).
@@ -158,11 +160,22 @@ The drawer on the right lets you configure:
 | **Type** | `boolean` (default), `number` or `string`. Set on creation and **immutable** afterwards |
 | **Value (when on)** / **Default value (when off)** | Only shown for `number`/`string` flags; required. The typed value returned when the flag is on (enabled + targeting/rollout match) vs. off/no-match |
 | **Enabled** | Master on/off switch (new flags start disabled) |
-| **Targeting — User IDs** | Comma-tag input; the flag returns `true` only for listed user IDs |
+| **Targeting — User IDs** | Comma-tag input; the flag is on only for listed user IDs (or for contexts matching an attribute rule) |
 | **Targeting — Attributes** | Key/value rules (e.g. `plan = premium, enterprise`) |
 | **Rollout percentage** | Enables the flag for N% of users via consistent hashing |
 
-**Evaluation order:** User IDs → Attributes → Rollout percentage → Enabled value
+**Evaluation order:** Enabled → Targeting → Rollout percentage
+
+1. **Enabled** — if the flag is disabled, it is off for everyone.
+2. **Targeting** — if targeting rules are set, the context must match at least
+   one of them: a listed user ID **or** a matching attribute. Otherwise the flag
+   is off.
+3. **Rollout percentage** — if a rollout is set, the user must *also* fall
+   within the percentage (requests without a `userId` are excluded).
+
+When every configured step passes, the flag is on and returns its value (`true`
+for boolean flags); otherwise it returns its default value (`false` for boolean
+flags).
 
 #### Live preview
 
@@ -174,18 +187,11 @@ The UI automatically reflects changes when a flag is modified — whether from a
 
 ## Usage
 
-### 1. Get an API Key
+### 1. Get your API Keys
 
 API keys are created per environment. Create an environment from the **web UI**
-(open a project and add an environment) and copy its API key (`ff_…`) — that key
-authenticates your requests. Each environment gets its own key, so flags stay
-isolated per environment.
-
-You'll use this `ff_…` key as a Bearer token for the requests below.
-
-### 2. Create a Feature Flag
-
-Each environment has **two** API keys:
+(open a project and add an environment): FlagForge generates **two** API keys
+for it.
 
 - **Client key** (`ff_…`) — meant to be distributed to apps/services. It can
   only read and evaluate flags.
@@ -194,6 +200,11 @@ Each environment has **two** API keys:
   can, **plus** create, update and delete flags via `/api/flags`.
 
 Both keys are shown next to their environment in the web UI (Projects page).
+Each environment has its own keys, so flags stay isolated per environment.
+Send the key as a Bearer token (`Authorization: Bearer <key>`) in the requests
+below.
+
+### 2. Create a Feature Flag
 
 Flags can be created and managed from the **web UI** (admin session), or from
 any trusted backend using the **secret key**:
@@ -314,7 +325,7 @@ curl -X POST http://localhost:3000/api/evaluate \
   -H "Authorization: Bearer ff_xxxxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
-    "flags": ["feature-a", "feature-b", "feature-c"],
+    "flags": ["feature-a", "feature-b", "checkout-variant"],
     "context": {
       "userId": "user-123",
       "attributes": {
@@ -329,9 +340,33 @@ Response:
 {
   "feature-a": true,
   "feature-b": false,
-  "feature-c": true
+  "checkout-variant": "v2"
 }
 ```
+
+Each value is the flag's resolved, typed value (`boolean`, `number` or
+`string`), as `value` in a single evaluation. Keys that don't exist in the
+environment return `false`.
+
+### Evaluate All Flags
+
+Evaluate every flag in the environment at once. Note that here `userId` and
+`attributes` are sent at the top level of the body, not inside `context`:
+
+```bash
+curl -X POST http://localhost:3000/api/evaluate/all \
+  -H "Authorization: Bearer ff_xxxxxxxxxxxxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "userId": "user-123",
+    "attributes": {
+      "plan": "premium"
+    }
+  }'
+```
+
+The response has the same shape as batch evaluation: an object mapping every
+flag key in the environment to its resolved value.
 
 ## API Reference
 
@@ -346,10 +381,10 @@ by creating an environment.
 | POST | `/admin/projects` | Create a project |
 | DELETE | `/admin/projects/:id` | Delete a project |
 | GET | `/admin/projects/:id/environments` | List a project's environments (with their API keys) |
-| POST | `/admin/projects/:id/environments` | Create an environment (generates its API key) |
+| POST | `/admin/projects/:id/environments` | Create an environment (generates its client and secret keys) |
 | PATCH | `/admin/projects/:id/environments/:envId` | Rename an environment |
 | DELETE | `/admin/projects/:id/environments/:envId` | Delete an environment |
-| POST | `/admin/environments/:envId/regenerate-key` | Regenerate an environment's API key |
+| POST | `/admin/environments/:envId/regenerate-key` | Regenerate the environment's client key; send `{"role": "secret"}` in the body to regenerate the secret key instead |
 
 ### Flag Management
 
@@ -366,12 +401,15 @@ web UI (admin session).
 | PATCH | `/api/flags/:key` | Update a flag | Secret key (`403` with client key) |
 | DELETE | `/api/flags/:key` | Delete a flag | Secret key (`403` with client key) |
 
-### Flag Evaluation (Requires Authentication)
+### Flag Evaluation
+
+All evaluation endpoints work with either API key (`Bearer ff_…` or `Bearer ffs_…`).
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/api/evaluate/:key` | Evaluate a single flag |
 | POST | `/api/evaluate` | Batch evaluate multiple flags |
+| POST | `/api/evaluate/all` | Evaluate all flags in the environment |
 
 ## MCP Server
 
@@ -438,7 +476,7 @@ class FlagForgeClient {
     this.apiKey = apiKey;
   }
 
-  async isEnabled(flagKey, context) {
+  async evaluate(flagKey, context) {
     const response = await fetch(`${this.apiUrl}/api/evaluate/${flagKey}`, {
       method: 'POST',
       headers: {
@@ -448,8 +486,17 @@ class FlagForgeClient {
       body: JSON.stringify(context)
     });
 
-    const data = await response.json();
-    return data.enabled;
+    return await response.json();
+  }
+
+  // Whether the flag is on for this context (works for every flag type)
+  async isEnabled(flagKey, context) {
+    return (await this.evaluate(flagKey, context)).enabled;
+  }
+
+  // The resolved, typed value (boolean, number or string)
+  async getValue(flagKey, context) {
+    return (await this.evaluate(flagKey, context)).value;
   }
 
   async evaluateMany(flagKeys, context) {
@@ -480,6 +527,9 @@ const enabled = await client.isEnabled('new-checkout-flow', {
 if (enabled) {
   // Show new checkout flow
 }
+
+// number/string flags: read the typed value
+const maxItems = await client.getValue('cart-max-items', { userId: 'user-123' });
 ```
 
 ### Python
@@ -496,13 +546,21 @@ class FlagForgeClient:
             'Content-Type': 'application/json'
         }
 
-    def is_enabled(self, flag_key, context):
+    def evaluate(self, flag_key, context):
         response = requests.post(
             f'{self.api_url}/api/evaluate/{flag_key}',
             headers=self.headers,
             json=context
         )
-        return response.json()['enabled']
+        return response.json()
+
+    def is_enabled(self, flag_key, context):
+        """Whether the flag is on for this context (works for every flag type)."""
+        return self.evaluate(flag_key, context)['enabled']
+
+    def get_value(self, flag_key, context):
+        """The resolved, typed value (bool, number or str)."""
+        return self.evaluate(flag_key, context)['value']
 
 # Usage
 client = FlagForgeClient('http://localhost:3000', 'ff_xxxxxxxxxxxxxxxxxx')
@@ -515,6 +573,9 @@ enabled = client.is_enabled('new-checkout-flow', {
 if enabled:
     # Show new checkout flow
     pass
+
+# number/string flags: read the typed value
+max_items = client.get_value('cart-max-items', {'userId': 'user-123'})
 ```
 
 ## Storage Options
